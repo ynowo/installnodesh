@@ -1127,6 +1127,149 @@ write_site() {
   printf '%s\n' "$SITE_THEME" > "$THEME_FILE"
 }
 
+configure_gov_block() {
+  local dir=/etc/remnanode
+  mkdir -p "$dir"
+  cat > "$dir/gov-block.domains" <<'GOVDOMAINS'
+# Государственные сайты — исходящие соединения с ноды дропаются
+gov.ru
+kremlin.ru
+scrf.gov.ru
+government.ru
+council.gov.ru
+duma.gov.ru
+cikrf.ru
+president-sovet.ru
+gosuslugi.ru
+pos.gosuslugi.ru
+esia.gosuslugi.ru
+nalog.gov.ru
+www.nalog.gov.ru
+nalog.ru
+egrul.nalog.ru
+service.nalog.ru
+mvd.ru
+mil.ru
+fsb.ru
+svr.gov.ru
+rosgvard.gov.ru
+mchs.gov.ru
+minzdrav.gov.ru
+edu.gov.ru
+mintrud.gov.ru
+minfin.gov.ru
+economy.gov.ru
+mincifry.gov.ru
+digital.gov.ru
+rossvyaz.ru
+rkn.gov.ru
+genproc.gov.ru
+sledcom.ru
+sudrf.ru
+vsrf.ru
+ksrf.ru
+mos.ru
+mos-gorsud.ru
+sfr.gov.ru
+fssp.gov.ru
+rospotrebnadzor.ru
+rostrud.gov.ru
+minenergo.gov.ru
+minpromtorg.gov.ru
+mid.ru
+transport.gov.ru
+mcx.gov.ru
+culture.gov.ru
+sport.gov.ru
+cbr.ru
+gosnadzor.gov.ru
+roskazna.ru
+fsa.gov.ru
+rosstat.gov.ru
+rupto.ru
+fas.gov.ru
+rosreestr.ru
+roszdravnadzor.ru
+obrnadzor.gov.ru
+minobrnauki.gov.ru
+rostransnadzor.gov.ru
+rosselhoznadroz.gov.ru
+rosselhoznadzor.gov.ru
+ac.gov.ru
+GOVDOMAINS
+  cat > /usr/local/sbin/remnanode-gov-block.sh <<'GOVBLOCK'
+#!/bin/bash
+set -u
+LIST=/etc/remnanode/gov-block.domains
+TMP=$(mktemp)
+trap 'rm -f "$TMP"' EXIT
+
+if ! nft list table inet govblock >/dev/null 2>&1; then
+  nft -f - <<'NFT'
+table inet govblock {
+	set gov4 { type ipv4_addr; flags interval; }
+	set gov6 { type ipv6_addr; flags interval; }
+	chain output { type filter hook output priority filter; policy accept;
+		ip daddr @gov4 counter drop
+		ip6 daddr @gov6 counter drop
+	}
+	chain forward { type filter hook forward priority filter; policy accept;
+		ip daddr @gov4 counter drop
+		ip6 daddr @gov6 counter drop
+	}
+}
+NFT
+fi
+
+python3 - "$LIST" > "$TMP" <<'PY' || exit 1
+import socket, sys
+doms = [l.strip() for l in open(sys.argv[1], encoding="utf-8") if l.strip() and not l.strip().startswith("#")]
+v4, v6 = set(), set()
+for d in doms:
+    try:
+        for r in socket.getaddrinfo(d, None):
+            ip = r[4][0]
+            (v4 if ":" not in ip else v6).add(ip)
+    except OSError:
+        pass
+if not v4:
+    sys.exit(1)
+print("flush set inet govblock gov4")
+print("add element inet govblock gov4 { %s }" % ", ".join(sorted(v4)))
+print("flush set inet govblock gov6")
+if v6:
+    print("add element inet govblock gov6 { %s }" % ", ".join(sorted(v6)))
+PY
+nft -f "$TMP"
+GOVBLOCK
+  chmod 700 /usr/local/sbin/remnanode-gov-block.sh
+  cat > /etc/systemd/system/remnanode-gov-block.service <<'GOVSERVICE'
+[Unit]
+Description=Remnanode: drop outbound connections to state sites
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/remnanode-gov-block.sh
+GOVSERVICE
+  cat > /etc/systemd/system/remnanode-gov-block.timer <<'GOVTIMER'
+[Unit]
+Description=Refresh gov-block IP set every 15 minutes
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=15min
+
+[Install]
+WantedBy=timers.target
+GOVTIMER
+  systemctl daemon-reload
+  systemctl enable --now remnanode-gov-block.timer >/dev/null 2>&1
+  systemctl restart remnanode-gov-block.service
+  echo "Фаервол: исходящие коннекты к госсайтам дропаются (IP обновляются каждые 15 минут)"
+}
+
 write_nginx_conf() {
   local with_https="$1" speedtest=0 holder
   [[ "$SITE_THEME" == speedtest || "$SITE_THEME" == lg ]] && speedtest=1
@@ -1754,6 +1897,7 @@ if (( ENABLE_SITE && ENABLE_HY2 )) && [[ "$SITE_DOMAIN" == "$HY2_DOMAIN" ]]; the
 fi
 
 configure_public_firewall
+  configure_gov_block
 
 if ask_yes_no_default_yes "Настроить сеть под большой трафик (BBR, буферы TCP/UDP, лимиты)?"; then
   apply_network_tuning
@@ -1817,7 +1961,13 @@ if (( ENABLE_SITE )); then
     certbot certonly --webroot -w "$ACME_DIR" -d "$SITE_DOMAIN" --cert-name "$SITE_DOMAIN" --non-interactive --agree-tos -m "$CERT_EMAIL"
   fi
   write_nginx_conf 1
-  curl -fsS --noproxy '*' --max-time 8 --resolve "$SITE_DOMAIN:$SITE_PORT:127.0.0.1" "https://$SITE_DOMAIN:$SITE_PORT/" >/dev/null || die "Локальная HTTPS-проверка self-steal не прошла"
+  # nginx reload асинхронный: порт появляется у мастера через несколько мс после SIGHUP
+  ok=0
+  for _ in {1..20}; do
+    if curl -fsS --noproxy '*' --max-time 8 --resolve "$SITE_DOMAIN:$SITE_PORT:127.0.0.1" "https://$SITE_DOMAIN:$SITE_PORT/" >/dev/null; then ok=1; break; fi
+    sleep 0.5
+  done
+  (( ok )) || die "Локальная HTTPS-проверка self-steal не прошла"
 fi
 
 umask 077
