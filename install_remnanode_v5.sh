@@ -12,6 +12,7 @@ SITE_PORT="${SELFSTEAL_PORT:-9444}"
 SITE_DIR="$REMNA_DIR/selfsteal/site"
 ACME_DIR="$REMNA_DIR/selfsteal/acme"
 NGINX_CONF="/etc/nginx/conf.d/remnanode-selfsteal.conf"
+SITE_NEXT_ACME_CONF="/etc/nginx/conf.d/remnanode-selfsteal-next-acme.conf"
 HY2_ACME_CONF="/etc/nginx/conf.d/remnanode-hysteria-acme.conf"
 CDN_NGINX_CONF="/etc/nginx/conf.d/remnanode-cdn-xhttp.conf"
 CDN_STATE_DIR="$REMNA_DIR/cdn"
@@ -58,6 +59,16 @@ ask_yes_no_default_yes() {
     ""|y|Y|yes|Yes|YES|д|Д|да|Да|ДА) return 0 ;;
     *) return 1 ;;
   esac
+}
+
+confirm_replacement() {
+  local label="$1" current="$2" selected="$3"
+  [[ "$current" == "$selected" ]] && return 0
+  echo "$label: сейчас $current, выбран $selected."
+  if ! ask_yes_no "Заменить текущую настройку?"; then
+    echo "Текущая настройка сохранена. Установщик остановлен до изменений конфигурации."
+    exit 0
+  fi
 }
 
 validate_domain() {
@@ -1136,7 +1147,6 @@ write_site() {
     [[ -z "$previous" ]] || mv "$previous" "$SITE_DIR"
     die "Не удалось заменить файлы сайта"
   fi
-  printf '%s\n' "$SITE_DOMAIN" > "$REMNA_DIR/selfsteal/domain"
   printf '%s\n' "$SITE_THEME" > "$THEME_FILE"
 }
 
@@ -1283,6 +1293,27 @@ GOVTIMER
   echo "Фаервол: исходящие коннекты к госсайтам дропаются (IP обновляются каждые 15 минут)"
 }
 
+start_site_next_acme() {
+  cat > "$SITE_NEXT_ACME_CONF" <<EOF
+server {
+    listen 80;
+    server_name $SITE_DOMAIN;
+    server_tokens off;
+    location ^~ /.well-known/acme-challenge/ {
+        root $ACME_DIR;
+        default_type text/plain;
+    }
+    location / {
+        return 404;
+    }
+}
+EOF
+  trap 'rm -f "$SITE_NEXT_ACME_CONF"' EXIT
+  nginx -t
+  systemctl enable --now nginx
+  systemctl reload nginx
+}
+
 write_nginx_conf() {
   local with_https="$1" speedtest=0 holder
   [[ "$SITE_THEME" == speedtest || "$SITE_THEME" == lg ]] && speedtest=1
@@ -1392,15 +1423,18 @@ cert_has_cdn_names() {
 
 issue_cdn_cert() {
   local cert_dir="/etc/letsencrypt/live/$CDN_PUBLIC_DOMAIN" names=""
+  local -a renewal_option=()
   CDN_CERT_AUTORENEW=0
   if [[ -s "$cert_dir/fullchain.pem" && -s "$cert_dir/privkey.pem" ]] && openssl x509 -in "$cert_dir/fullchain.pem" -noout -checkend 0 >/dev/null 2>&1; then
     names="$(openssl x509 -in "$cert_dir/fullchain.pem" -noout -ext subjectAltName)"
-    cert_has_cdn_names "$names" || die "Сертификат $CDN_PUBLIC_DOMAIN не содержит оба домена CDN и origin"
-    if [[ -f "/etc/letsencrypt/renewal/$CDN_PUBLIC_DOMAIN.conf" ]] && grep -Eq '^authenticator[[:space:]]*=[[:space:]]*dns-cloudflare$' "/etc/letsencrypt/renewal/$CDN_PUBLIC_DOMAIN.conf"; then
-      CDN_CERT_AUTORENEW=1
+    if cert_has_cdn_names "$names"; then
+      if [[ -f "/etc/letsencrypt/renewal/$CDN_PUBLIC_DOMAIN.conf" ]] && grep -Eq '^authenticator[[:space:]]*=[[:space:]]*dns-cloudflare$' "/etc/letsencrypt/renewal/$CDN_PUBLIC_DOMAIN.conf"; then
+        CDN_CERT_AUTORENEW=1
+      fi
+      return 0
     fi
-    return 0
   fi
+  if [[ -e "$cert_dir" ]]; then renewal_option=(--force-renewal); fi
 
   if [[ -n "${CF_API_TOKEN:-}" || -s "$CDN_CF_CREDENTIALS" ]]; then
     if [[ -n "${CF_API_TOKEN:-}" ]]; then
@@ -1413,12 +1447,12 @@ issue_cdn_cert() {
       DEBIAN_FRONTEND=noninteractive apt-get install -y python3-certbot-dns-cloudflare
     fi
     certbot plugins 2>/dev/null | grep -q dns-cloudflare || die "Certbot не видит плагин dns-cloudflare"
-    certbot certonly --dns-cloudflare --dns-cloudflare-credentials "$CDN_CF_CREDENTIALS" --dns-cloudflare-propagation-seconds 30 \
+    certbot certonly --dns-cloudflare --dns-cloudflare-credentials "$CDN_CF_CREDENTIALS" --dns-cloudflare-propagation-seconds 30 "${renewal_option[@]}" \
       -d "$CDN_PUBLIC_DOMAIN" -d "$CDN_ORIGIN_DOMAIN" --cert-name "$CDN_PUBLIC_DOMAIN" --non-interactive --agree-tos -m "$CERT_EMAIL"
     CDN_CERT_AUTORENEW=1
   else
     echo "Для сертификата $CDN_PUBLIC_DOMAIN и $CDN_ORIGIN_DOMAIN Certbot попросит создать TXT-записи _acme-challenge в DNS."
-    certbot certonly --manual --preferred-challenges dns \
+    certbot certonly --manual --preferred-challenges dns "${renewal_option[@]}" \
       -d "$CDN_PUBLIC_DOMAIN" -d "$CDN_ORIGIN_DOMAIN" --cert-name "$CDN_PUBLIC_DOMAIN" --agree-tos -m "$CERT_EMAIL" < /dev/tty
   fi
 
@@ -1988,6 +2022,9 @@ if ask_yes_no_default_yes "Настроить сайт для REALITY self-steal
   SITE_DOMAIN="$(read_required 'Домен этой ноды (например, de1.willproject.cc): ')"
   SITE_DOMAIN="$(printf '%s' "$SITE_DOMAIN" | tr '[:upper:]' '[:lower:]')"
   validate_domain "$SITE_DOMAIN"
+  if [[ -f "$REMNA_DIR/selfsteal/domain" ]]; then
+    confirm_replacement "Домен self-steal" "$(cat "$REMNA_DIR/selfsteal/domain")" "$SITE_DOMAIN"
+  fi
 fi
 
 ENABLE_HY2=0
@@ -2031,9 +2068,17 @@ if (( ENABLE_CDN )); then
   [[ "$CDN_XHTTP_PATH" =~ ^/[a-zA-Z0-9_-]+/index\.html$ ]] || die "CDN_XHTTP_PATH должен иметь вид /media-.../index.html"
   CDN_XHTTP_ROUTE="${CDN_XHTTP_PATH%/index.html}"
   if [[ -f "$CDN_STATE_DIR/origin-domain" ]]; then
-    [[ "$(cat "$CDN_STATE_DIR/origin-domain")" == "$CDN_ORIGIN_DOMAIN" && "$(cat "$CDN_STATE_DIR/public-domain")" == "$CDN_PUBLIC_DOMAIN" ]] || die "На ноде уже настроен другой CDN origin"
+    confirm_replacement "Домены CDN (публичный, origin)" \
+      "$(cat "$CDN_STATE_DIR/public-domain"), $(cat "$CDN_STATE_DIR/origin-domain")" \
+      "$CDN_PUBLIC_DOMAIN, $CDN_ORIGIN_DOMAIN"
     if [[ -f "$CDN_STATE_DIR/xhttp-path" ]]; then
-      [[ "$(cat "$CDN_STATE_DIR/xhttp-path")" == "$CDN_XHTTP_PATH" ]] || die "На ноде уже настроен другой путь XHTTP"
+      confirm_replacement "Путь XHTTP" "$(cat "$CDN_STATE_DIR/xhttp-path")" "$CDN_XHTTP_PATH"
+    fi
+    if [[ -f "$CDN_STATE_DIR/origin-port" ]]; then
+      confirm_replacement "Порт CDN origin" "$(cat "$CDN_STATE_DIR/origin-port")" "$CDN_ORIGIN_PORT"
+    fi
+    if [[ -f "$CDN_STATE_DIR/xhttp-port" ]]; then
+      confirm_replacement "Локальный порт XHTTP" "$(cat "$CDN_STATE_DIR/xhttp-port")" "$CDN_XHTTP_PORT"
     fi
   elif [[ -e "$CDN_NGINX_CONF" ]]; then
     die "Файл $CDN_NGINX_CONF уже существует, но не создан этим установщиком"
@@ -2088,11 +2133,6 @@ if (( ENABLE_SITE || ENABLE_HY2 || ENABLE_CDN )); then
 fi
 
 if (( ENABLE_SITE )); then
-  existing_domain=""
-  if [[ -f "$REMNA_DIR/selfsteal/domain" ]]; then
-    existing_domain="$(cat "$REMNA_DIR/selfsteal/domain")"
-  fi
-  [[ -z "$existing_domain" || "$existing_domain" == "$SITE_DOMAIN" ]] || die "Установлен другой домен self-steal: $existing_domain"
   # с Cloudflare запись только что выставлена через API: кеш резолверов здесь только мешал бы
   (( USE_CF )) || check_domain_dns "$SITE_DOMAIN"
 fi
@@ -2109,7 +2149,6 @@ mkdir -p "$REMNA_DIR"
 
 if (( ENABLE_SITE )); then
   install -d -m 755 "$REMNA_DIR/selfsteal" "$SITE_DIR" "$ACME_DIR"
-  write_site
   tune_nginx_main
   if (( SHARED_DOMAIN )); then
     # Нельзя объявлять два server_name на одном порту 80 для одного домена.
@@ -2117,8 +2156,13 @@ if (( ENABLE_SITE )); then
   fi
   # на том же домене по UDP 443 работает Hysteria2: настоящий сайт объявляет HTTP/3 сам
   if (( ENABLE_HY2 && SHARED_DOMAIN )); then touch "$REMNA_DIR/selfsteal/h3"; else rm -f "$REMNA_DIR/selfsteal/h3"; fi
-  write_nginx_conf 0
-  if (( ENABLE_HY2 && ! SHARED_DOMAIN )); then start_hy2_acme; fi
+  if [[ -f "$NGINX_CONF" ]]; then
+    if [[ ! -f "$REMNA_DIR/selfsteal/domain" || "$(cat "$REMNA_DIR/selfsteal/domain")" != "$SITE_DOMAIN" ]]; then
+      start_site_next_acme
+    fi
+  else
+    write_nginx_conf 0
+  fi
   if [[ -f "/etc/letsencrypt/live/$SITE_DOMAIN/fullchain.pem" ]]; then
     if [[ ! -f "/etc/letsencrypt/renewal/$SITE_DOMAIN.conf" ]] || ! grep -Eq '^authenticator[[:space:]]*=[[:space:]]*webroot$' "/etc/letsencrypt/renewal/$SITE_DOMAIN.conf"; then
       certbot renew --cert-name "$SITE_DOMAIN" --webroot --webroot-path "$ACME_DIR" --dry-run
@@ -2127,7 +2171,13 @@ if (( ENABLE_SITE )); then
   else
     certbot certonly --webroot -w "$ACME_DIR" -d "$SITE_DOMAIN" --cert-name "$SITE_DOMAIN" --non-interactive --agree-tos -m "$CERT_EMAIL"
   fi
+  if [[ -f "$SITE_NEXT_ACME_CONF" ]]; then
+    rm -f "$SITE_NEXT_ACME_CONF"
+    trap - EXIT
+  fi
+  write_site
   write_nginx_conf 1
+  if (( ENABLE_HY2 && ! SHARED_DOMAIN )); then start_hy2_acme; fi
   # nginx reload асинхронный: порт появляется у мастера через несколько мс после SIGHUP
   ok=0
   for _ in {1..20}; do
@@ -2135,15 +2185,11 @@ if (( ENABLE_SITE )); then
     sleep 0.5
   done
   (( ok )) || die "Локальная HTTPS-проверка self-steal не прошла"
+  printf '%s\n' "$SITE_DOMAIN" > "$REMNA_DIR/selfsteal/domain"
 fi
 
 if (( ENABLE_CDN )); then
   install -d -m 755 "$CDN_STATE_DIR"
-  printf '%s\n' "$CDN_ORIGIN_DOMAIN" > "$CDN_STATE_DIR/origin-domain"
-  printf '%s\n' "$CDN_PUBLIC_DOMAIN" > "$CDN_STATE_DIR/public-domain"
-  printf '%s\n' "$CDN_ORIGIN_PORT" > "$CDN_STATE_DIR/origin-port"
-  printf '%s\n' "$CDN_XHTTP_PORT" > "$CDN_STATE_DIR/xhttp-port"
-  printf '%s\n' "$CDN_XHTTP_PATH" > "$CDN_STATE_DIR/xhttp-path"
   if (( ! ENABLE_SITE )); then tune_nginx_main; fi
   issue_cdn_cert
   write_cdn_nginx_conf
@@ -2153,6 +2199,11 @@ if (( ENABLE_CDN )); then
     sleep 0.5
   done
   (( ok )) || die "Локальная HTTPS-проверка CDN origin не прошла"
+  printf '%s\n' "$CDN_ORIGIN_DOMAIN" > "$CDN_STATE_DIR/origin-domain"
+  printf '%s\n' "$CDN_PUBLIC_DOMAIN" > "$CDN_STATE_DIR/public-domain"
+  printf '%s\n' "$CDN_ORIGIN_PORT" > "$CDN_STATE_DIR/origin-port"
+  printf '%s\n' "$CDN_XHTTP_PORT" > "$CDN_STATE_DIR/xhttp-port"
+  printf '%s\n' "$CDN_XHTTP_PATH" > "$CDN_STATE_DIR/xhttp-path"
 fi
 
 umask 077
