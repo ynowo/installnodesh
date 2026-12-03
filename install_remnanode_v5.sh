@@ -14,11 +14,12 @@ ACME_DIR="$REMNA_DIR/selfsteal/acme"
 NGINX_CONF="/etc/nginx/conf.d/remnanode-selfsteal.conf"
 HY2_ACME_CONF="/etc/nginx/conf.d/remnanode-hysteria-acme.conf"
 CDN_NGINX_CONF="/etc/nginx/conf.d/remnanode-cdn-xhttp.conf"
-CDN_ACME_DIR="$REMNA_DIR/cdn/acme"
 CDN_STATE_DIR="$REMNA_DIR/cdn"
+CDN_CF_CREDENTIALS="/etc/letsencrypt/remnanode-cdn-cloudflare.ini"
 CDN_ORIGIN_PORT="${CDN_ORIGIN_PORT:-10443}"
-CDN_XHTTP_PORT="${CDN_XHTTP_PORT:-9443}"
-CDN_XHTTP_PATH="${CDN_XHTTP_PATH:-/xhttppath/}"
+CDN_XHTTP_PORT="${CDN_XHTTP_PORT:-}"
+CDN_XHTTP_PATH="${CDN_XHTTP_PATH:-}"
+CDN_XHTTP_ROUTE=""
 SHARED_HY2_HOOK="/etc/letsencrypt/renewal-hooks/deploy/00-remnanode-shared-hy2-cert.sh"
 RENEW_HOOK="/etc/letsencrypt/renewal-hooks/deploy/restart-remnanode.sh"
 THEME_FILE="$REMNA_DIR/selfsteal/theme"
@@ -74,7 +75,7 @@ validate_domain() {
 configure_public_firewall() {
   local -a ports=(443/tcp)
   local port zone zones existing_cdn_port=""
-  if (( ENABLE_SITE || ENABLE_HY2 || ENABLE_CDN )) || [[ -f "$CDN_STATE_DIR/origin-domain" ]]; then ports+=(80/tcp); fi
+  if (( ENABLE_SITE || ENABLE_HY2 )); then ports+=(80/tcp); fi
   if (( ENABLE_HY2 )); then ports+=(443/udp); fi
   if (( ENABLE_CDN )); then
     existing_cdn_port="$CDN_ORIGIN_PORT"
@@ -1382,35 +1383,65 @@ EOF
   systemctl reload nginx
 }
 
-write_cdn_nginx_conf() {
-  local with_https="$1" holder=""
-  if (( with_https )); then
-    holder="$(ss -ltnpH "sport = :$CDN_ORIGIN_PORT" 2>/dev/null | grep -v nginx || true)"
-    [[ -z "$holder" ]] || die "Порт $CDN_ORIGIN_PORT для CDN origin занят: $holder"
-  fi
-  {
-    cat <<EOF
-server {
-    listen 80;
-    server_name $CDN_ORIGIN_DOMAIN;
-    server_tokens off;
-    location ^~ /.well-known/acme-challenge/ {
-        root $CDN_ACME_DIR;
-        default_type text/plain;
-    }
-    location / {
-        return 404;
-    }
+cert_has_cdn_names() {
+  local names="$1" domain
+  for domain in "$CDN_PUBLIC_DOMAIN" "$CDN_ORIGIN_DOMAIN"; do
+    printf '%s\n' "$names" | tr ',' '\n' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' | grep -Fxq "DNS:$domain" || return 1
+  done
 }
-EOF
-    if (( with_https )); then
-      cat <<EOF
+
+issue_cdn_cert() {
+  local cert_dir="/etc/letsencrypt/live/$CDN_PUBLIC_DOMAIN" names=""
+  CDN_CERT_AUTORENEW=0
+  if [[ -s "$cert_dir/fullchain.pem" && -s "$cert_dir/privkey.pem" ]] && openssl x509 -in "$cert_dir/fullchain.pem" -noout -checkend 0 >/dev/null 2>&1; then
+    names="$(openssl x509 -in "$cert_dir/fullchain.pem" -noout -ext subjectAltName)"
+    cert_has_cdn_names "$names" || die "Сертификат $CDN_PUBLIC_DOMAIN не содержит оба домена CDN и origin"
+    if [[ -f "/etc/letsencrypt/renewal/$CDN_PUBLIC_DOMAIN.conf" ]] && grep -Eq '^authenticator[[:space:]]*=[[:space:]]*dns-cloudflare$' "/etc/letsencrypt/renewal/$CDN_PUBLIC_DOMAIN.conf"; then
+      CDN_CERT_AUTORENEW=1
+    fi
+    return 0
+  fi
+
+  if [[ -n "${CF_API_TOKEN:-}" || -s "$CDN_CF_CREDENTIALS" ]]; then
+    if [[ -n "${CF_API_TOKEN:-}" ]]; then
+      [[ "$CF_API_TOKEN" =~ ^[a-zA-Z0-9._-]+$ ]] || die "CF_API_TOKEN содержит недопустимые символы"
+      install -m 600 /dev/null "$CDN_CF_CREDENTIALS"
+      printf 'dns_cloudflare_api_token = %s\n' "$CF_API_TOKEN" > "$CDN_CF_CREDENTIALS"
+    fi
+    if ! certbot plugins 2>/dev/null | grep -q dns-cloudflare; then
+      apt-get update
+      DEBIAN_FRONTEND=noninteractive apt-get install -y python3-certbot-dns-cloudflare
+    fi
+    certbot plugins 2>/dev/null | grep -q dns-cloudflare || die "Certbot не видит плагин dns-cloudflare"
+    certbot certonly --dns-cloudflare --dns-cloudflare-credentials "$CDN_CF_CREDENTIALS" --dns-cloudflare-propagation-seconds 30 \
+      -d "$CDN_PUBLIC_DOMAIN" -d "$CDN_ORIGIN_DOMAIN" --cert-name "$CDN_PUBLIC_DOMAIN" --non-interactive --agree-tos -m "$CERT_EMAIL"
+    CDN_CERT_AUTORENEW=1
+  else
+    echo "Для сертификата $CDN_PUBLIC_DOMAIN и $CDN_ORIGIN_DOMAIN Certbot попросит создать TXT-записи _acme-challenge в DNS."
+    certbot certonly --manual --preferred-challenges dns \
+      -d "$CDN_PUBLIC_DOMAIN" -d "$CDN_ORIGIN_DOMAIN" --cert-name "$CDN_PUBLIC_DOMAIN" --agree-tos -m "$CERT_EMAIL" < /dev/tty
+  fi
+
+  [[ -s "$cert_dir/fullchain.pem" && -s "$cert_dir/privkey.pem" ]] || die "Сертификат CDN не создан"
+  names="$(openssl x509 -in "$cert_dir/fullchain.pem" -noout -ext subjectAltName)"
+  cert_has_cdn_names "$names" || die "Сертификат CDN не содержит оба домена"
+}
+
+write_cdn_nginx_conf() {
+  local holder=""
+  holder="$(ss -ltnpH "sport = :$CDN_ORIGIN_PORT" 2>/dev/null | grep -v nginx || true)"
+  [[ -z "$holder" ]] || die "Порт $CDN_ORIGIN_PORT для CDN origin занят: $holder"
+  cat > "$CDN_NGINX_CONF" <<EOF
+upstream remnanode_cdn_xhttp {
+    server 127.0.0.1:$CDN_XHTTP_PORT;
+    keepalive 64;
+}
 
 server {
     listen $CDN_ORIGIN_PORT ssl http2;
     server_name $CDN_ORIGIN_DOMAIN $CDN_PUBLIC_DOMAIN;
-    ssl_certificate /etc/letsencrypt/live/$CDN_ORIGIN_DOMAIN/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/$CDN_ORIGIN_DOMAIN/privkey.pem;
+    ssl_certificate /etc/letsencrypt/live/$CDN_PUBLIC_DOMAIN/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/$CDN_PUBLIC_DOMAIN/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
     server_tokens off;
 
@@ -1419,17 +1450,14 @@ server {
         return 200 "ok-from-origin";
     }
 
-    location $CDN_XHTTP_PATH {
-        proxy_pass http://127.0.0.1:$CDN_XHTTP_PORT;
+    location ~ ^$CDN_XHTTP_ROUTE(?:/|\$) {
+        proxy_pass http://remnanode_cdn_xhttp;
         proxy_http_version 1.1;
-        proxy_set_header Host \$host;
+        proxy_set_header Host $CDN_PUBLIC_DOMAIN;
         proxy_set_header X-Real-IP \$remote_addr;
-        proxy_set_header X-Forwarded-For \$proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto \$scheme;
-        proxy_set_header Upgrade \$http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_read_timeout 300s;
-        proxy_send_timeout 300s;
+        proxy_set_header Connection "";
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
         proxy_buffering off;
         proxy_request_buffering off;
         access_log off;
@@ -1440,8 +1468,6 @@ server {
     }
 }
 EOF
-    fi
-  } > "$CDN_NGINX_CONF"
   nginx -t
   systemctl enable --now nginx
   systemctl reload nginx
@@ -1992,14 +2018,28 @@ if (( ENABLE_CDN )); then
   [[ "$CDN_PUBLIC_DOMAIN" != "$CDN_ORIGIN_DOMAIN" ]] || die "CDN и origin должны иметь разные домены"
   [[ "$CDN_PUBLIC_DOMAIN" != "$SITE_DOMAIN" && "$CDN_ORIGIN_DOMAIN" != "$SITE_DOMAIN" ]] || die "Домены CDN не должны совпадать с доменом self-steal"
   [[ "$CDN_PUBLIC_DOMAIN" != "$HY2_DOMAIN" && "$CDN_ORIGIN_DOMAIN" != "$HY2_DOMAIN" ]] || die "Домены CDN не должны совпадать с доменом Hysteria2"
+  if [[ -z "$CDN_XHTTP_PORT" ]]; then
+    if [[ -f "$CDN_STATE_DIR/xhttp-port" ]]; then CDN_XHTTP_PORT="$(cat "$CDN_STATE_DIR/xhttp-port")"; else CDN_XHTTP_PORT=8443; fi
+  fi
+  if [[ -z "$CDN_XHTTP_PATH" ]]; then
+    if [[ -f "$CDN_STATE_DIR/xhttp-path" ]]; then
+      CDN_XHTTP_PATH="$(cat "$CDN_STATE_DIR/xhttp-path")"
+    else
+      CDN_XHTTP_PATH="/media-$(od -An -N12 -tx1 /dev/urandom | tr -d '[:space:]')/index.html"
+    fi
+  fi
+  [[ "$CDN_XHTTP_PATH" =~ ^/[a-zA-Z0-9_-]+/index\.html$ ]] || die "CDN_XHTTP_PATH должен иметь вид /media-.../index.html"
+  CDN_XHTTP_ROUTE="${CDN_XHTTP_PATH%/index.html}"
   if [[ -f "$CDN_STATE_DIR/origin-domain" ]]; then
     [[ "$(cat "$CDN_STATE_DIR/origin-domain")" == "$CDN_ORIGIN_DOMAIN" && "$(cat "$CDN_STATE_DIR/public-domain")" == "$CDN_PUBLIC_DOMAIN" ]] || die "На ноде уже настроен другой CDN origin"
+    if [[ -f "$CDN_STATE_DIR/xhttp-path" ]]; then
+      [[ "$(cat "$CDN_STATE_DIR/xhttp-path")" == "$CDN_XHTTP_PATH" ]] || die "На ноде уже настроен другой путь XHTTP"
+    fi
   elif [[ -e "$CDN_NGINX_CONF" ]]; then
     die "Файл $CDN_NGINX_CONF уже существует, но не создан этим установщиком"
   fi
   [[ "$CDN_ORIGIN_PORT" =~ ^[1-9][0-9]*$ ]] && (( CDN_ORIGIN_PORT >= 1024 && CDN_ORIGIN_PORT <= 65535 )) || die "Некорректный CDN_ORIGIN_PORT"
   [[ "$CDN_XHTTP_PORT" =~ ^[1-9][0-9]*$ ]] && (( CDN_XHTTP_PORT >= 1024 && CDN_XHTTP_PORT <= 65535 )) || die "Некорректный CDN_XHTTP_PORT"
-  [[ "$CDN_XHTTP_PATH" =~ ^/[a-zA-Z0-9._~/-]+/$ && "$CDN_XHTTP_PATH" != *"//"* ]] || die "CDN_XHTTP_PATH должен быть безопасным путём с завершающим /"
   [[ "$CDN_ORIGIN_PORT" != "$NODE_PORT" && "$CDN_ORIGIN_PORT" != "$CDN_XHTTP_PORT" ]] || die "Порт CDN origin пересекается с портом ноды или XHTTP"
   [[ "$CDN_XHTTP_PORT" != "$NODE_PORT" && "$CDN_XHTTP_PORT" != 443 ]] || die "Локальный порт XHTTP пересекается с портом ноды или 443"
   if (( ENABLE_SITE )); then
@@ -2098,22 +2138,15 @@ if (( ENABLE_SITE )); then
 fi
 
 if (( ENABLE_CDN )); then
-  install -d -m 755 "$CDN_STATE_DIR" "$CDN_ACME_DIR"
+  install -d -m 755 "$CDN_STATE_DIR"
   printf '%s\n' "$CDN_ORIGIN_DOMAIN" > "$CDN_STATE_DIR/origin-domain"
   printf '%s\n' "$CDN_PUBLIC_DOMAIN" > "$CDN_STATE_DIR/public-domain"
   printf '%s\n' "$CDN_ORIGIN_PORT" > "$CDN_STATE_DIR/origin-port"
-  if (( ENABLE_HY2 && ! ENABLE_SITE )); then install -d -m 755 "$ACME_DIR"; fi
+  printf '%s\n' "$CDN_XHTTP_PORT" > "$CDN_STATE_DIR/xhttp-port"
+  printf '%s\n' "$CDN_XHTTP_PATH" > "$CDN_STATE_DIR/xhttp-path"
   if (( ! ENABLE_SITE )); then tune_nginx_main; fi
-  if [[ -f "/etc/letsencrypt/live/$CDN_ORIGIN_DOMAIN/fullchain.pem" ]]; then
-    [[ -f "/etc/letsencrypt/renewal/$CDN_ORIGIN_DOMAIN.conf" ]] || die "У сертификата $CDN_ORIGIN_DOMAIN нет настройки продления Certbot"
-    grep -Eq '^authenticator[[:space:]]*=[[:space:]]*webroot$' "/etc/letsencrypt/renewal/$CDN_ORIGIN_DOMAIN.conf" || die "Сертификат $CDN_ORIGIN_DOMAIN использует другой способ продления; настройте webroot для $CDN_ACME_DIR"
-    write_cdn_nginx_conf 1
-  else
-    write_cdn_nginx_conf 0
-    certbot certonly --webroot -w "$CDN_ACME_DIR" -d "$CDN_ORIGIN_DOMAIN" --cert-name "$CDN_ORIGIN_DOMAIN" --non-interactive --agree-tos -m "$CERT_EMAIL"
-    write_cdn_nginx_conf 1
-  fi
-  if (( ENABLE_HY2 && ! ENABLE_SITE )); then start_hy2_acme; fi
+  issue_cdn_cert
+  write_cdn_nginx_conf
   ok=0
   for _ in {1..20}; do
     if [[ "$(curl -fsS --noproxy '*' --max-time 8 --resolve "$CDN_ORIGIN_DOMAIN:$CDN_ORIGIN_PORT:127.0.0.1" "https://$CDN_ORIGIN_DOMAIN:$CDN_ORIGIN_PORT/healthz-test" 2>/dev/null || true)" == ok-from-origin ]]; then ok=1; break; fi
@@ -2163,7 +2196,7 @@ if (( ENABLE_HY2 )); then
     # Второй сертификат НЕ запрашиваем, а копируем сертификат и ключ.
     copy_shared_hy2_cert
   elif [[ ! -f "/etc/letsencrypt/live/$HY2_DOMAIN/fullchain.pem" ]]; then
-    if (( ENABLE_SITE || ENABLE_CDN )); then
+    if (( ENABLE_SITE )); then
       certbot certonly --webroot -w "$ACME_DIR" -d "$HY2_DOMAIN" --cert-name "$HY2_DOMAIN" --non-interactive --agree-tos -m "$CERT_EMAIL"
     else
       certbot certonly --standalone -d "$HY2_DOMAIN" --non-interactive --agree-tos -m "$CERT_EMAIL"
@@ -2245,10 +2278,15 @@ EOF
 fi
 if (( ENABLE_CDN )); then
   echo "CDN origin: https://$CDN_ORIGIN_DOMAIN:$CDN_ORIGIN_PORT → nginx → 127.0.0.1:$CDN_XHTTP_PORT$CDN_XHTTP_PATH"
-  echo "Сертификат origin: /etc/letsencrypt/live/$CDN_ORIGIN_DOMAIN/fullchain.pem"
-  echo "Ключ origin: /etc/letsencrypt/live/$CDN_ORIGIN_DOMAIN/privkey.pem"
-  echo "В CDN настройте источник HTTPS $CDN_ORIGIN_DOMAIN:$CDN_ORIGIN_PORT, SNI $CDN_ORIGIN_DOMAIN, Host как у клиента ($CDN_PUBLIC_DOMAIN), кеширование выключено."
-  echo "Публичный домен $CDN_PUBLIC_DOMAIN и его CNAME настройте в CDN отдельно; сертификат на ноде выпущен только для origin."
+  echo "Сертификат для CDN и origin: /etc/letsencrypt/live/$CDN_PUBLIC_DOMAIN/fullchain.pem"
+  echo "Ключ: /etc/letsencrypt/live/$CDN_PUBLIC_DOMAIN/privkey.pem"
+  if (( CDN_CERT_AUTORENEW )); then
+    echo "Сертификат продлевается автоматически через Cloudflare DNS."
+  else
+    echo "Сертификат выпущен через ручную DNS-проверку; до истечения срока повторите certbot certonly --manual --preferred-challenges dns -d $CDN_PUBLIC_DOMAIN -d $CDN_ORIGIN_DOMAIN --cert-name $CDN_PUBLIC_DOMAIN."
+  fi
+  echo "В CDN настройте источник HTTPS $CDN_ORIGIN_DOMAIN:$CDN_ORIGIN_PORT, SNI $CDN_PUBLIC_DOMAIN, Host $CDN_PUBLIC_DOMAIN, кеширование выключено."
+  echo "Публичный домен $CDN_PUBLIC_DOMAIN и его CNAME настройте в CDN отдельно."
   echo "В Remnawave настройте XHTTP inbound: listen=127.0.0.1, port=$CDN_XHTTP_PORT, host=$CDN_PUBLIC_DOMAIN, path=$CDN_XHTTP_PATH, mode=packet-up, security=none."
-  echo "Проверка после запуска inbound: curl -i --resolve '$CDN_ORIGIN_DOMAIN:$CDN_ORIGIN_PORT:127.0.0.1' -H 'Host: $CDN_PUBLIC_DOMAIN' 'https://$CDN_ORIGIN_DOMAIN:$CDN_ORIGIN_PORT$CDN_XHTTP_PATH' (пустой GET обычно даёт 400)."
+  echo "Проверка после запуска inbound: curl -i --resolve '$CDN_PUBLIC_DOMAIN:$CDN_ORIGIN_PORT:127.0.0.1' 'https://$CDN_PUBLIC_DOMAIN:$CDN_ORIGIN_PORT$CDN_XHTTP_PATH' (пустой GET обычно даёт 400)."
 fi
