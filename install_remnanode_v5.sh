@@ -248,6 +248,63 @@ EOF
   systemctl start remnanode-panel-firewall.service
 }
 
+configure_scanner_block() {
+  if ! command -v nft >/dev/null 2>&1; then
+    apt-get update
+    DEBIAN_FRONTEND=noninteractive apt-get install -y nftables
+  fi
+  install -d -m 755 /usr/local/sbin
+  cat > /usr/local/sbin/remnanode-scanner-block <<'SCANNER_SCRIPT'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+rules="$(mktemp)"
+trap 'rm -f "$rules"' EXIT
+{
+  if nft list table inet remnanode_scanners >/dev/null 2>&1; then
+    echo 'delete table inet remnanode_scanners'
+  fi
+  cat <<'NFT'
+table inet remnanode_scanners {
+  set sources4 {
+    type ipv4_addr
+    flags interval
+    elements = { 212.192.158.0/24, 85.142.100.0/24 }
+  }
+  chain input {
+    type filter hook input priority -250; policy accept;
+    ip saddr @sources4 counter drop
+  }
+  chain forward {
+    type filter hook forward priority -250; policy accept;
+    ip saddr @sources4 counter drop
+  }
+}
+NFT
+} > "$rules"
+nft -c -f "$rules"
+nft -f "$rules"
+SCANNER_SCRIPT
+  chmod 755 /usr/local/sbin/remnanode-scanner-block
+  cat > /etc/systemd/system/remnanode-scanner-block.service <<'SCANNER_SERVICE'
+[Unit]
+Description=Drop inbound traffic from documented scanner ranges
+After=nftables.service ufw.service firewalld.service
+Before=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/remnanode-scanner-block
+
+[Install]
+WantedBy=multi-user.target
+SCANNER_SERVICE
+  systemctl daemon-reload
+  systemctl enable remnanode-scanner-block.service >/dev/null
+  systemctl restart remnanode-scanner-block.service
+  echo 'Входящие соединения от 212.192.158.0/24 и 85.142.100.0/24 заблокированы.'
+}
+
 write_formats_site() {
   local variant
   variant=$(( $(printf '%s' "$SITE_DOMAIN" | cksum | awk '{print $1}') % 6 ))
@@ -1980,6 +2037,11 @@ EOF
 }
 
 [[ $EUID -eq 0 ]] || die "Run as root"
+if [[ "${1:-}" == "--block-scanners" ]]; then
+  [[ $# -eq 1 ]] || die "Использование: $0 --block-scanners"
+  configure_scanner_block
+  exit 0
+fi
 if [[ "${1:-}" == "--refresh-site" ]]; then
   [[ $# -eq 1 ]] || die "Использование: $0 --refresh-site"
   [[ -f "$REMNA_DIR/selfsteal/domain" && -d "$SITE_DIR" && -f "$NGINX_CONF" ]] || die "Сайт self-steal ещё не установлен"
@@ -2111,7 +2173,8 @@ if (( ENABLE_SITE && ENABLE_HY2 )) && [[ "$SITE_DOMAIN" == "$HY2_DOMAIN" ]]; the
 fi
 
 configure_public_firewall
-  configure_gov_block
+configure_scanner_block
+configure_gov_block
 
 if ask_yes_no_default_yes "Настроить сеть под большой трафик (BBR, буферы TCP/UDP, лимиты)?"; then
   apply_network_tuning
