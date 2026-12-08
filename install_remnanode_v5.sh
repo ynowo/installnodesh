@@ -26,6 +26,7 @@ RENEW_HOOK="/etc/letsencrypt/renewal-hooks/deploy/restart-remnanode.sh"
 THEME_FILE="$REMNA_DIR/selfsteal/theme"
 SPEED_PORT="${SELFSTEAL_SPEED_PORT:-$((SITE_PORT + 1))}"
 SITE_THEMES=(speedtest lg mirror nightly podcast lectures gameserver)
+AUTO_THEMES=(mirror nightly podcast lectures gameserver)
 SYSCTL_CONF="/etc/sysctl.d/90-remnanode-net.conf"
 CF_HELPER="/usr/local/sbin/remnanode-cf-dns"
 CF_ENV="/etc/remnanode/cloudflare.env"
@@ -33,19 +34,36 @@ USE_CF=0
 NODE_IPV4=""
 NODE_IPV6=""
 
-die() { echo "ERROR: $*" >&2; exit 1; }
+if [[ -t 1 ]]; then
+  C_RESET=$'\e[0m' C_BOLD=$'\e[1m' C_DIM=$'\e[2m' C_CYAN=$'\e[38;5;44m' C_GREEN=$'\e[32m' C_YELLOW=$'\e[33m' C_RED=$'\e[31m'
+else
+  C_RESET="" C_BOLD="" C_DIM="" C_CYAN="" C_GREEN="" C_YELLOW="" C_RED=""
+fi
+STEP_NO=0
+die() { echo "${C_RED}✗ $*${C_RESET}" >&2; exit 1; }
+step() { STEP_NO=$((STEP_NO + 1)); printf '\n%s▸ %s%s\n' "$C_CYAN$C_BOLD" "$*" "$C_RESET"; }
+ok() { printf '  %s✓%s %s\n' "$C_GREEN" "$C_RESET" "$*"; }
+warn() { printf '  %s!%s %s\n' "$C_YELLOW" "$C_RESET" "$*"; }
+note() { printf '  %s%s%s\n' "$C_DIM" "$*" "$C_RESET"; }
+
+nginx_supports_reject_handshake() {
+  local version major minor patch
+  version="$(nginx -v 2>&1 | sed -n 's|.*nginx/\([0-9.]*\).*|\1|p')"
+  IFS=. read -r major minor patch <<< "$version"
+  (( major > 1 || (major == 1 && (minor > 19 || (minor == 19 && ${patch:-0} >= 4))) ))
+}
 
 read_required() {
   local value=""
   while [[ -z "$value" ]]; do
-    read -r -p "$1" value </dev/tty
+    read -r -p "  ${C_BOLD}?${C_RESET} $1" value </dev/tty
   done
   printf '%s' "$value"
 }
 
 ask_yes_no() {
   local answer=""
-  read -r -p "$1 [y/N]: " answer </dev/tty
+  read -r -p "  ${C_BOLD}?${C_RESET} $1 ${C_DIM}[y/N]${C_RESET}: " answer </dev/tty
   case "$answer" in
     y|Y|yes|Yes|YES|д|Д|да|Да|ДА) return 0 ;;
     *) return 1 ;;
@@ -54,7 +72,7 @@ ask_yes_no() {
 
 ask_yes_no_default_yes() {
   local answer=""
-  read -r -p "$1 [Y/n]: " answer </dev/tty
+  read -r -p "  ${C_BOLD}?${C_RESET} $1 ${C_DIM}[Y/n]${C_RESET}: " answer </dev/tty
   case "$answer" in
     ""|y|Y|yes|Yes|YES|д|Д|да|Да|ДА) return 0 ;;
     *) return 1 ;;
@@ -1161,16 +1179,17 @@ pick_theme() {
   local requested="${SELFSTEAL_THEME:-}" stored=""
   [[ -f "$THEME_FILE" ]] && stored="$(cat "$THEME_FILE")"
   if [[ "$requested" == random ]]; then
-    requested="${SITE_THEMES[RANDOM % ${#SITE_THEMES[@]}]}"
+    requested="${AUTO_THEMES[RANDOM % ${#AUTO_THEMES[@]}]}"
   fi
   if [[ -n "$requested" ]]; then
     [[ " ${SITE_THEMES[*]} formats " == *" $requested "* ]] || die "Неизвестный SELFSTEAL_THEME=$requested. Есть: ${SITE_THEMES[*]} formats random"
     SITE_THEME="$requested"
-  elif [[ -n "$stored" && " ${SITE_THEMES[*]} " == *" $stored "* ]]; then
+  elif [[ -n "$stored" && " ${AUTO_THEMES[*]} " == *" $stored "* ]]; then
     SITE_THEME="$stored"
   else
-    # один домен — один шаблон: при переустановке сайт не меняется, а у разных нод выходят разные
-    SITE_THEME="${SITE_THEMES[$(( $(printf '%s' "$SITE_DOMAIN" | cksum | awk '{print $1}') % ${#SITE_THEMES[@]} ))]}"
+    # один домен — один шаблон: при переустановке сайт не меняется, а у разных нод выходят разные.
+    # speedtest и lg (в нём тоже спидтест) в автовыбор не входят: только через SELFSTEAL_THEME
+    SITE_THEME="${AUTO_THEMES[$(( $(printf '%s' "$SITE_DOMAIN" | cksum | awk '{print $1}') % ${#AUTO_THEMES[@]} ))]}"
   fi
 }
 
@@ -1526,12 +1545,26 @@ write_cdn_nginx_conf() {
   local holder=""
   holder="$(ss -ltnpH "sport = :$CDN_ORIGIN_PORT" 2>/dev/null | grep -v nginx || true)"
   [[ -z "$holder" ]] || die "Порт $CDN_ORIGIN_PORT для CDN origin занят: $holder"
+  local reject_block=""
+  if nginx_supports_reject_handshake; then
+    # без нужного SNI порт origin не отдаёт ни сертификат, ни HTTPS: чекеры по IP видят только обрыв handshake
+    reject_block="server {
+    listen $CDN_ORIGIN_PORT ssl default_server;
+$( [[ -e /proc/net/if_inet6 ]] && printf '    listen [::]:%s ssl default_server;' "$CDN_ORIGIN_PORT" )
+    server_name _;
+    ssl_reject_handshake on;
+}
+"
+  else
+    warn "nginx $(nginx -v 2>&1 | sed 's/.*\///') старше 1.19.4: порт $CDN_ORIGIN_PORT будет отдавать HTTPS любому SNI"
+  fi
   cat > "$CDN_NGINX_CONF" <<EOF
 upstream remnanode_cdn_xhttp {
     server 127.0.0.1:$CDN_XHTTP_PORT;
     keepalive 64;
 }
 
+$reject_block
 server {
     listen $CDN_ORIGIN_PORT ssl http2;
 $( [[ -e /proc/net/if_inet6 ]] && printf '    listen [::]:%s ssl http2;' "$CDN_ORIGIN_PORT" )
@@ -1969,7 +2002,7 @@ wait_public_dns() {
   for (( i = 0; i < 36; i++ )); do
     seen="$(dig +short A "$domain" @1.1.1.1 | sort -u | tr '\n' ' ')$(dig +short A "$domain" @8.8.8.8 | sort -u | tr '\n' ' ')"
     if [[ "$seen" == "$want $want " ]]; then
-      echo "DNS $domain → $want виден в 1.1.1.1 и 8.8.8.8"
+      ok "DNS $domain → $want виден в 1.1.1.1 и 8.8.8.8"
       return 0
     fi
     sleep 5
@@ -2037,6 +2070,7 @@ EOF
 }
 
 [[ $EUID -eq 0 ]] || die "Run as root"
+printf '%s\n  will · установка Remnanode v5%s\n%s  %s · %s%s\n' "$C_CYAN$C_BOLD" "$C_RESET" "$C_DIM" "$(hostname)" "$(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-linux}")" "$C_RESET"
 if [[ "${1:-}" == "--block-scanners" ]]; then
   [[ $# -eq 1 ]] || die "Использование: $0 --block-scanners"
   configure_scanner_block
@@ -2190,6 +2224,7 @@ if (( ENABLE_SITE || ENABLE_HY2 || ENABLE_CDN )); then
   fi
   detect_node_ips
   valid_ipv4 "$NODE_IPV4" || die "Не удалось определить внешний IPv4 ноды. Укажите SELFSTEAL_PUBLIC_IP."
+  step "DNS"
   setup_cloudflare
   if (( USE_CF )); then
     dns_names=""
@@ -2218,6 +2253,7 @@ fi
 mkdir -p "$REMNA_DIR"
 
 if (( ENABLE_SITE )); then
+  step "Сайт self-steal ($SITE_DOMAIN)"
   install -d -m 755 "$REMNA_DIR/selfsteal" "$SITE_DIR" "$ACME_DIR"
   tune_nginx_main
   if (( SHARED_DOMAIN )); then
@@ -2255,10 +2291,12 @@ if (( ENABLE_SITE )); then
     sleep 0.5
   done
   (( ok )) || die "Локальная HTTPS-проверка self-steal не прошла"
+  ok "сайт отвечает на 127.0.0.1:$SITE_PORT (шаблон $SITE_THEME)"
   printf '%s\n' "$SITE_DOMAIN" > "$REMNA_DIR/selfsteal/domain"
 fi
 
 if (( ENABLE_CDN )); then
+  step "CDN origin ($CDN_ORIGIN_DOMAIN:$CDN_ORIGIN_PORT)"
   install -d -m 755 "$CDN_STATE_DIR"
   if (( ! ENABLE_SITE )); then tune_nginx_main; fi
   start_cdn_acme
@@ -2270,6 +2308,14 @@ if (( ENABLE_CDN )); then
     sleep 0.5
   done
   (( ok )) || die "Локальная HTTPS-проверка CDN origin не прошла"
+  ok "origin отвечает ok-from-origin"
+  if nginx_supports_reject_handshake; then
+    if curl -sk --noproxy '*' --max-time 5 "https://127.0.0.1:$CDN_ORIGIN_PORT/" >/dev/null 2>&1; then
+      warn "порт $CDN_ORIGIN_PORT отдаёт HTTPS без SNI origin — проверьте конфиги nginx"
+    else
+      ok "без SNI origin порт $CDN_ORIGIN_PORT обрывает handshake"
+    fi
+  fi
   printf '%s\n' "$CDN_ORIGIN_DOMAIN" > "$CDN_STATE_DIR/origin-domain"
   printf '%s\n' "$CDN_PUBLIC_DOMAIN" > "$CDN_STATE_DIR/public-domain"
   printf '%s\n' "$CDN_ORIGIN_PORT" > "$CDN_STATE_DIR/origin-port"
@@ -2309,6 +2355,7 @@ if [[ -d /etc/letsencrypt ]]; then
 EOF
 fi
 
+step "Порты и фаервол"
 review_public_ports
 configure_panel_firewall
 
@@ -2364,12 +2411,14 @@ EOF
   chmod +x "$RENEW_HOOK"
 fi
 
+step "Запуск Remnanode"
 cd "$REMNA_DIR"
-docker compose pull
-docker compose up -d
+docker compose pull --quiet
+docker compose up -d --quiet-pull 2>&1 | grep -v -e '^\s*$' | sed 's/^/  /' || true
+docker ps --filter name=remnanode --format '{{.Status}}' | grep -q '^Up' && ok "remnanode запущен" || die "remnanode не запустился: docker logs remnanode"
 
-echo "=== DONE ==="
-docker ps --filter name=remnanode
+printf '\n%s════════════  will · нода готова  ════════════%s\n' "$C_CYAN$C_BOLD" "$C_RESET"
+note "IP: ${NODE_IPV4:-?}${NODE_IPV6:+ / $NODE_IPV6} · порт панели $NODE_PORT"
 if (( ENABLE_SITE )); then
   echo "После настройки REALITY сайт будет доступен по адресу: https://$SITE_DOMAIN/ (шаблон $SITE_THEME)"
   echo "REALITY: target=127.0.0.1:$SITE_PORT, serverNames=[\"$SITE_DOMAIN\"], xver=0"
