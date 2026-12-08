@@ -2069,8 +2069,200 @@ EOF
   echo "DNS: раз в 10 минут проверяю IP ноды и правлю записи ($domains)"
 }
 
+STATUS_FAILS=0
+status_bad() { warn "$*"; STATUS_FAILS=$((STATUS_FAILS + 1)); }
+
+cert_days_left() {
+  local end
+  end="$(openssl x509 -enddate -noout -in "$1" 2>/dev/null | cut -d= -f2)" || return 1
+  [[ -n "$end" ]] || return 1
+  echo $(( ($(date -d "$end" +%s) - $(date +%s)) / 86400 ))
+}
+
+run_status() {
+  local node_port="" domain days ip seen origin_domain origin_port site_domain f name state
+  detect_node_ips
+  printf '%s\n  will · состояние ноды%s\n%s  %s · %s%s\n' "$C_CYAN$C_BOLD" "$C_RESET" "$C_DIM" "$(hostname)" "${NODE_IPV4:-IP не определён}${NODE_IPV6:+ / $NODE_IPV6}" "$C_RESET"
+
+  step "Remnanode"
+  [[ -f "$REMNA_DIR/.env" ]] && node_port="$(sed -n 's/^NODE_PORT=//p' "$REMNA_DIR/.env" | tail -n1)"
+  state="$(docker ps --filter name='^remnanode$' --format '{{.Status}}' 2>/dev/null || true)"
+  if [[ "$state" == Up* ]]; then ok "контейнер: $state"; else status_bad "контейнер remnanode не запущен (${state:-нет})"; fi
+  if [[ -n "$node_port" && -n "$(ss -ltnH "sport = :$node_port" 2>/dev/null)" ]]; then ok "порт панели $node_port слушается"; else status_bad "порт панели ${node_port:-?} не слушается"; fi
+  if [[ "$(ss -ltnpH "sport = :443" 2>/dev/null)" == *rw-core* ]]; then ok "xray (rw-core) на 443"; else note "xray на 443 не слушает (профиль без inbound на 443 или нода ещё не получила конфиг)"; fi
+
+  step "Порты наружу"
+  local eph_low tcp_ports udp_ports port
+  eph_low="$(awk '{print $1}' /proc/sys/net/ipv4/ip_local_port_range 2>/dev/null || echo 32768)"
+  tcp_ports="$(ss -ltnH 2>/dev/null | awk '{print $4}' | grep -vE '^(127\.|\[::1\]|\[::ffff:127)' | sed -E 's/.*[:]//' | sort -un | tr '\n' ' ' || true)"
+  udp_ports="$(ss -lunH 2>/dev/null | awk '{print $4}' | grep -vE '^(127\.|\[::1\]|\[::ffff:127)' | sed -E 's/.*[:]//' | awk -v lo="$eph_low" '$1 < lo' | sort -un | tr '\n' ' ' || true)"
+  note "TCP: ${tcp_ports:-нет}"
+  note "UDP: ${udp_ports:-нет}"
+  for port in $tcp_ports; do
+    case "$port" in 22|80|443|"$node_port") continue ;; esac
+    if curl -sk --noproxy '*' --max-time 4 "https://127.0.0.1:$port/" -o /dev/null 2>/dev/null; then
+      status_bad "порт $port отдаёт HTTPS без SNI — сканеры видят лишний веб-сервер"
+    fi
+  done
+
+  step "Сертификаты"
+  shopt -s nullglob
+  for f in /etc/letsencrypt/live/*/fullchain.pem; do
+    name="$(basename "$(dirname "$f")")"
+    days="$(cert_days_left "$f" || echo "?")"
+    if [[ "$days" == "?" ]]; then status_bad "$name: не читается"
+    elif (( days < 0 )); then status_bad "$name: истёк $(( -days )) дн. назад"
+    elif (( days < 14 )); then status_bad "$name: осталось $days дн."
+    else ok "$name: $days дн."; fi
+  done
+  shopt -u nullglob
+  if systemctl is-enabled --quiet certbot.timer 2>/dev/null || systemctl is-enabled --quiet snap.certbot.renew.timer 2>/dev/null || [[ -f /etc/cron.d/certbot ]]; then ok "автопродление certbot включено"; else status_bad "автопродление certbot не найдено"; fi
+
+  step "DNS"
+  local -a domains=()
+  [[ -f "$REMNA_DIR/selfsteal/domain" ]] && domains+=("$(cat "$REMNA_DIR/selfsteal/domain")")
+  [[ -f "$CDN_STATE_DIR/origin-domain" ]] && domains+=("$(cat "$CDN_STATE_DIR/origin-domain")")
+  if [[ -f "$CF_ENV" ]]; then
+    for domain in $(sed -n 's/^CF_DOMAINS="\(.*\)"$/\1/p' "$CF_ENV"); do domains+=("$domain"); done
+  fi
+  if (( ${#domains[@]} == 0 )); then note "доменов ноды не найдено"; fi
+  for domain in $(printf '%s\n' "${domains[@]}" | sort -u); do
+    seen="$(dig +short A "$domain" @1.1.1.1 2>/dev/null | grep -E '^[0-9.]+$' | sort -u | tr '\n' ' ' | sed 's/ $//')"
+    if [[ "$seen" == "$NODE_IPV4" ]]; then ok "$domain → $seen"; else status_bad "$domain → ${seen:-нет записи}, а IP ноды $NODE_IPV4"; fi
+  done
+  if systemctl is-active --quiet remnanode-cf-dns.timer 2>/dev/null; then ok "DNS-вотчер включён"; else note "DNS-вотчер выключен"; fi
+
+  if [[ -f "$REMNA_DIR/selfsteal/domain" ]]; then
+    site_domain="$(cat "$REMNA_DIR/selfsteal/domain")"
+    step "Сайт self-steal ($site_domain)"
+    if curl -fsS --noproxy '*' --max-time 8 --resolve "$site_domain:$SITE_PORT:127.0.0.1" "https://$site_domain:$SITE_PORT/" -o /dev/null 2>/dev/null; then ok "отвечает на 127.0.0.1:$SITE_PORT (шаблон $(cat "$THEME_FILE" 2>/dev/null || echo ?))"; else status_bad "не отвечает на 127.0.0.1:$SITE_PORT"; fi
+  fi
+
+  if [[ -f "$CDN_STATE_DIR/origin-domain" ]]; then
+    origin_domain="$(cat "$CDN_STATE_DIR/origin-domain")"
+    origin_port="$(cat "$CDN_STATE_DIR/origin-port" 2>/dev/null || echo "$CDN_ORIGIN_PORT")"
+    step "CDN origin ($origin_domain:$origin_port)"
+    if [[ "$(curl -fsS --noproxy '*' --max-time 8 --resolve "$origin_domain:$origin_port:127.0.0.1" "https://$origin_domain:$origin_port/healthz-test" 2>/dev/null || true)" == ok-from-origin ]]; then ok "healthz отвечает"; else status_bad "healthz не отвечает"; fi
+    if curl -sk --noproxy '*' --max-time 5 "https://127.0.0.1:$origin_port/" -o /dev/null 2>/dev/null; then status_bad "без SNI origin порт $origin_port отдаёт HTTPS — чекеры это видят"; else ok "без SNI origin handshake обрывается"; fi
+  fi
+
+  printf '\n'
+  if (( STATUS_FAILS == 0 )); then printf '%s✓ всё в порядке%s\n' "$C_GREEN$C_BOLD" "$C_RESET"; else printf '%s! проблем: %s%s\n' "$C_YELLOW$C_BOLD" "$STATUS_FAILS" "$C_RESET"; fi
+  (( STATUS_FAILS == 0 ))
+}
+
+BACKUP_PATHS=(
+  "$REMNA_DIR" /etc/remnanode /etc/letsencrypt /var/www
+  /etc/nginx/nginx.conf /etc/nginx/conf.d /etc/nginx/sites-available /etc/nginx/sites-enabled
+  "$SYSCTL_CONF" /etc/modules-load.d/remnanode-bbr.conf
+)
+
+run_backup() {
+  local out="${1:-/root/remnanode-backup-$(hostname)-$(date +%Y%m%d-%H%M).tar.gz}" manifest
+  local -a paths=()
+  local f
+  step "Бэкап ноды"
+  for f in "${BACKUP_PATHS[@]}" /etc/systemd/system/remnanode-* /etc/systemd/system/docker.service.d/remnanode-* /etc/systemd/system/nginx.service.d/remnanode-* /usr/local/sbin/remnanode-*; do
+    [[ -e "$f" ]] && paths+=("${f#/}")
+  done
+  (( ${#paths[@]} )) || die "Нечего сохранять: нода не установлена"
+  manifest="$(mktemp)"
+  detect_node_ips
+  {
+    echo "host=$(hostname)"
+    echo "date=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "ipv4=$NODE_IPV4"
+    echo "ipv6=$NODE_IPV6"
+    echo "units=$(cd /etc/systemd/system && ls -1 remnanode-*.service remnanode-*.timer 2>/dev/null | tr '\n' ' ')"
+    echo "enabled=$(systemctl list-unit-files 'remnanode-*' --state=enabled --no-legend 2>/dev/null | awk '{print $1}' | tr '\n' ' ')"
+  } > "$manifest"
+  install -d -m 700 "$REMNA_DIR"
+  install -m 600 "$manifest" "$REMNA_DIR/backup-manifest"
+  rm -f "$manifest"
+  paths+=("${REMNA_DIR#/}/backup-manifest")
+  umask 077
+  tar --sparse -czf "$out" -C / "${paths[@]}"
+  umask 022
+  ok "архив: $out ($(du -h "$out" | cut -f1))"
+  note "внутри ключ ноды (SECRET_KEY) и приватные ключи сертификатов — храните как пароль"
+  note "забрать к себе: scp root@${NODE_IPV4:-<ip>}:$out ."
+  note "развернуть на новом сервере: bash install_remnanode_v5.sh --restore $(basename "$out")"
+}
+
+run_restore() {
+  local archive="$1" units enabled unit packages=()
+  [[ -f "$archive" ]] || die "Нет файла $archive"
+  tar -tzf "$archive" "${REMNA_DIR#/}/backup-manifest" >/dev/null 2>&1 || die "$archive — не бэкап этого установщика"
+  printf '%s\n  will · восстановление ноды%s\n' "$C_CYAN$C_BOLD" "$C_RESET"
+  tar -xzf "$archive" -O "${REMNA_DIR#/}/backup-manifest" | sed 's/^/  /'
+
+  step "Пакеты"
+  command -v nginx >/dev/null || packages+=(nginx)
+  command -v certbot >/dev/null || packages+=(certbot)
+  command -v dig >/dev/null || packages+=(dnsutils)
+  command -v python3 >/dev/null || packages+=(python3)
+  command -v nft >/dev/null || packages+=(nftables)
+  command -v curl >/dev/null || packages+=(curl)
+  if (( ${#packages[@]} )); then
+    apt-get update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${packages[@]}" >/dev/null
+    ok "поставлены: ${packages[*]}"
+  else
+    ok "всё уже стоит"
+  fi
+  if ! command -v docker >/dev/null 2>&1; then
+    curl -fsSL https://get.docker.com | sh >/dev/null 2>&1 || die "Docker не установился"
+    ok "Docker установлен"
+  fi
+  docker compose version >/dev/null 2>&1 || die "docker compose not found"
+
+  step "Файлы"
+  systemctl stop nginx 2>/dev/null || true
+  tar --sparse -xzf "$archive" -C /
+  ok "распакованы"
+
+  step "Сеть и сервисы"
+  if [[ -f "$SYSCTL_CONF" ]]; then
+    modprobe tcp_bbr 2>/dev/null || true
+    sysctl -q --system >/dev/null 2>&1 || true
+    ok "сетевой тюнинг применён"
+  fi
+  systemctl daemon-reload
+  units="$(sed -n 's/^units=//p' "$REMNA_DIR/backup-manifest")"
+  enabled="$(sed -n 's/^enabled=//p' "$REMNA_DIR/backup-manifest")"
+  for unit in $enabled; do
+    if systemctl enable --now "$unit" >/dev/null 2>&1; then ok "$unit"; else warn "$unit не запустился"; fi
+  done
+  [[ -n "$units" ]] || note "своих юнитов в бэкапе нет"
+  nginx -t >/dev/null 2>&1 || die "nginx -t не принял восстановленный конфиг: nginx -t"
+  systemctl enable --now nginx >/dev/null 2>&1
+  systemctl restart nginx
+  ok "nginx"
+
+  step "Remnanode"
+  (cd "$REMNA_DIR" && docker compose pull --quiet && docker compose up -d --quiet-pull >/dev/null 2>&1)
+  ok "remnanode запущен"
+
+  if [[ -x "$CF_HELPER" && -f "$CF_ENV" ]]; then
+    step "DNS на новый IP"
+    set -a; . "$CF_ENV"; set +a
+    if SECRET_KEY="$(sed -n 's/^SECRET_KEY=//p' "$REMNA_DIR/.env" | tail -n1)" "$CF_HELPER" sync 2>&1 | sed 's/^/  /'; then
+      ok "DNS и адрес ноды в панели обновлены"
+    else
+      warn "DNS не обновился — запустите позже: $CF_HELPER sync"
+    fi
+  fi
+
+  printf '\n'
+  run_status || true
+}
+
 [[ $EUID -eq 0 ]] || die "Run as root"
-printf '%s\n  will · установка Remnanode v5%s\n%s  %s · %s%s\n' "$C_CYAN$C_BOLD" "$C_RESET" "$C_DIM" "$(hostname)" "$(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-linux}")" "$C_RESET"
+case "${1:-}" in
+  --status) run_status; exit $? ;;
+  --backup) run_backup "${2:-}"; exit 0 ;;
+  --restore) [[ -n "${2:-}" ]] || die "Использование: $0 --restore <архив.tar.gz>"; run_restore "$2"; exit 0 ;;
+esac
 if [[ "${1:-}" == "--block-scanners" ]]; then
   [[ $# -eq 1 ]] || die "Использование: $0 --block-scanners"
   configure_scanner_block
@@ -2089,6 +2281,7 @@ if [[ "${1:-}" == "--refresh-site" ]]; then
   exit 0
 fi
 [[ $# -eq 0 ]] || die "Неизвестный аргумент: $1"
+printf '%s\n  will · установка Remnanode v5%s\n%s  %s · %s%s\n' "$C_CYAN$C_BOLD" "$C_RESET" "$C_DIM" "$(hostname)" "$(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-linux}")" "$C_RESET"
 [[ "$SITE_PORT" =~ ^[1-9][0-9]*$ ]] && (( SITE_PORT >= 1024 && SITE_PORT <= 65535 )) || die "SELFSTEAL_PORT должен быть числом от 1024 до 65535"
 if [[ -z "$NODE_PORT" && -f "$REMNA_DIR/.env" ]]; then
   NODE_PORT="$(sed -n 's/^NODE_PORT=//p' "$REMNA_DIR/.env" | tail -n1)"
@@ -2415,7 +2608,7 @@ step "Запуск Remnanode"
 cd "$REMNA_DIR"
 docker compose pull --quiet
 docker compose up -d --quiet-pull 2>&1 | grep -v -e '^\s*$' | sed 's/^/  /' || true
-docker ps --filter name=remnanode --format '{{.Status}}' | grep -q '^Up' && ok "remnanode запущен" || die "remnanode не запустился: docker logs remnanode"
+[[ "$(docker ps --filter name='^remnanode$' --format '{{.Status}}')" == Up* ]] && ok "remnanode запущен" || die "remnanode не запустился: docker logs remnanode"
 
 printf '\n%s════════════  will · нода готова  ════════════%s\n' "$C_CYAN$C_BOLD" "$C_RESET"
 note "IP: ${NODE_IPV4:-?}${NODE_IPV6:+ / $NODE_IPV6} · порт панели $NODE_PORT"
