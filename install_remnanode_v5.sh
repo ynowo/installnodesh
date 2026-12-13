@@ -55,6 +55,13 @@ nginx_supports_reject_handshake() {
 
 read_required() {
   local value=""
+  if [[ "${WILL_BATCH_MODE:-0}" == 1 ]]; then
+    local field="WILL_INPUT_${2:?GUI input name required}"
+    value="${!field:-}"
+    [[ -n "$value" ]] || die "Не заполнено поле: $2"
+    printf '%s' "$value"
+    return 0
+  fi
   while [[ -z "$value" ]]; do
     read -r -p "  ${C_BOLD}?${C_RESET} $1" value </dev/tty
   done
@@ -63,6 +70,11 @@ read_required() {
 
 ask_yes_no() {
   local answer=""
+  if [[ "${WILL_BATCH_MODE:-0}" == 1 ]]; then
+    local field="WILL_INPUT_${2:?GUI option name required}"
+    [[ "${!field:-0}" == 1 ]]
+    return $?
+  fi
   read -r -p "  ${C_BOLD}?${C_RESET} $1 ${C_DIM}[y/N]${C_RESET}: " answer </dev/tty
   case "$answer" in
     y|Y|yes|Yes|YES|д|Д|да|Да|ДА) return 0 ;;
@@ -72,6 +84,11 @@ ask_yes_no() {
 
 ask_yes_no_default_yes() {
   local answer=""
+  if [[ "${WILL_BATCH_MODE:-0}" == 1 ]]; then
+    local field="WILL_INPUT_${2:?GUI option name required}"
+    [[ "${!field:-0}" == 1 ]]
+    return $?
+  fi
   read -r -p "  ${C_BOLD}?${C_RESET} $1 ${C_DIM}[Y/n]${C_RESET}: " answer </dev/tty
   case "$answer" in
     ""|y|Y|yes|Yes|YES|д|Д|да|Да|ДА) return 0 ;;
@@ -82,6 +99,7 @@ ask_yes_no_default_yes() {
 confirm_replacement() {
   local label="$1" current="$2" selected="$3"
   [[ "$current" == "$selected" ]] && return 0
+  [[ "${WILL_BATCH_MODE:-0}" != 1 ]] || die "Настройка $label уже существует: используйте обычный интерактивный установщик для замены"
   echo "$label: сейчас $current, выбран $selected."
   if ! ask_yes_no "Заменить текущую настройку?"; then
     echo "Текущая настройка сохранена. Установщик остановлен до изменений конфигурации."
@@ -1667,7 +1685,7 @@ review_public_ports() {
   if [[ -n "$ports" ]]; then
     echo "Наружу открыты лишние TCP-порты (сканеры видят их как признак прокси):"
     printf '%s' "$listing"
-    if ask_yes_no_default_yes "Закрыть их снаружи? Локально сервисы продолжат работать"; then
+    if ask_yes_no_default_yes "Закрыть их снаружи? Локально сервисы продолжат работать" close_ports; then
       CLOSED_TCP="$(printf '%s\n' $previous $ports | sort -un | tr '\n' ' ' | sed 's/ $//')"
     fi
   fi
@@ -2025,7 +2043,7 @@ point_dns() {
   if [[ -n "$moving" ]]; then
     echo "На старом IP ноды висит ещё (переедет на новый вместе с доменом):"
     sed 's/^/  /' <<< "$moving"
-    if ask_yes_no_default_yes "Перевести всё это на $NODE_IPV4?"; then
+    if ask_yes_no_default_yes "Перевести всё это на $NODE_IPV4?" migrate_dns; then
       extra+=(--move-old)
     fi
   fi
@@ -2039,6 +2057,7 @@ enable_dns_watch() {
   umask 077
   {
     printf 'CF_DOMAINS="%s"\n' "$domains"
+    if [[ -n "${NODE_DNS_API:-}" ]]; then printf 'NODE_DNS_API=%s\n' "$NODE_DNS_API"; fi
     if [[ -n "$CF_API_TOKEN" ]]; then printf 'CF_API_TOKEN=%s\n' "$CF_API_TOKEN"; fi
   } > "$CF_ENV"
   umask 022
@@ -2270,7 +2289,7 @@ install_will_master_agent() {
       [[ "$mode" != required ]]
       return
     fi
-    if [[ "$mode" != required ]] && ! ask_yes_no_default_yes "Подключить ноду к мастер-панели will?"; then return 0; fi
+    if [[ "$mode" != required ]] && ! ask_yes_no_default_yes "Подключить ноду к мастер-панели will?" master_agent; then return 0; fi
     read -r -s -p "  Одноразовый ключ из мастер-панели: " enrollment_token </dev/tty
     printf '\n'
   fi
@@ -2289,8 +2308,50 @@ install_will_master_agent() {
   return "$result"
 }
 
+load_gui_config() {
+  command -v python3 >/dev/null || die "Для режима GUI нужен Python 3"
+  local config_file result=0
+  umask 077
+  config_file="$(mktemp /tmp/will-node-gui.XXXXXXXX)"
+  python3 -c '
+import json,re,shlex,sys
+try:
+    data=json.load(sys.stdin)
+    if not isinstance(data,dict):raise ValueError("Ожидается объект JSON")
+    mode=data.get("mode","agent")
+    if mode not in ("agent","node"):raise ValueError("Некорректный режим")
+    def out(key,value):print("export "+key+"="+shlex.quote(str(value)))
+    out("WILL_BATCH_MODE",1);out("WILL_INSTALL_ACTION",mode)
+    strings={"master_url":"WILL_MASTER_URL","enroll_token":"WILL_MASTER_ENROLL_TOKEN","secret_key":"SECRET_KEY","node_port":"NODE_PORT","panel_domain":"PANEL_DOMAIN","theme":"SELFSTEAL_THEME","dns_api":"NODE_DNS_API"}
+    for key,dest in strings.items():
+        if key in data:out(dest,"" if key=="theme" and data[key]=="auto" else data[key])
+    for key in ("secret_key","site_domain","hy2_domain","cdn_public_domain","cdn_origin_domain"):
+        out("WILL_INPUT_"+key,data.get(key,""))
+    for key in ("site","hysteria","cdn","network_tuning","watch_dns","migrate_dns","close_ports"):
+        value=data.get(key,False)
+        if not isinstance(value,bool):raise ValueError("Некорректное значение "+key)
+        out("WILL_INPUT_"+key,int(value))
+    out("WILL_INPUT_master_agent",1)
+except (ValueError,TypeError) as error:
+    print("Некорректная конфигурация GUI: "+str(error),file=sys.stderr)
+    raise SystemExit(1)
+' > "$config_file" || result=$?
+  if (( result )); then rm -f "$config_file"; return "$result"; fi
+  source "$config_file"
+  rm -f "$config_file"
+  [[ "$WILL_MASTER_URL" == https://* ]] || die "Нужен HTTPS-адрес мастер-панели"
+  [[ "$WILL_MASTER_ENROLL_TOKEN" =~ ^[A-Za-z0-9_-]{32,128}$ ]] || die "Некорректный ключ подключения"
+}
+
 [[ $EUID -eq 0 ]] || die "Run as root"
 case "${1:-}" in
+  --config-stdin)
+    [[ $# -eq 1 ]] || die "Использование: $0 --config-stdin"
+    load_gui_config
+    shift
+    if [[ "$WILL_INSTALL_ACTION" == agent ]]; then install_will_master_agent required; exit $?; fi
+    [[ ! -f "$REMNA_DIR/.env" ]] || die "Remnanode уже установлен: выберите подключение существующей ноды"
+    ;;
   --master-agent) install_will_master_agent required; exit $? ;;
   --status) run_status; exit $? ;;
   --backup) run_backup "${2:-}"; exit 0 ;;
@@ -2340,14 +2401,14 @@ if [[ -z "$SECRET_KEY" && -f "$REMNA_DIR/.env" ]]; then
   SECRET_KEY="$(sed -n 's/^SECRET_KEY=//p' "$REMNA_DIR/.env" | tail -n1)"
 fi
 if [[ -z "$SECRET_KEY" ]]; then
-  SECRET_KEY="$(read_required 'SECRET_KEY: ')"
+  SECRET_KEY="$(read_required 'SECRET_KEY: ' secret_key)"
 fi
 
 ENABLE_SITE=0
 SITE_DOMAIN=""
-if ask_yes_no_default_yes "Настроить сайт для REALITY self-steal?"; then
+if ask_yes_no_default_yes "Настроить сайт для REALITY self-steal?" site; then
   ENABLE_SITE=1
-  SITE_DOMAIN="$(read_required 'Домен этой ноды (например, de1.willproject.cc): ')"
+  SITE_DOMAIN="$(read_required 'Домен этой ноды (например, de1.willproject.cc): ' site_domain)"
   SITE_DOMAIN="$(printf '%s' "$SITE_DOMAIN" | tr '[:upper:]' '[:lower:]')"
   validate_domain "$SITE_DOMAIN"
   if [[ -f "$REMNA_DIR/selfsteal/domain" ]]; then
@@ -2358,9 +2419,9 @@ fi
 ENABLE_HY2=0
 HY2_DOMAIN=""
 
-if ask_yes_no "Нужна Hysteria2?"; then
+if ask_yes_no "Нужна Hysteria2?" hysteria; then
   ENABLE_HY2=1
-  HY2_DOMAIN="$(read_required 'Домен Hysteria2: ')"
+  HY2_DOMAIN="$(read_required 'Домен Hysteria2: ' hy2_domain)"
   HY2_DOMAIN="$(printf '%s' "$HY2_DOMAIN" | tr '[:upper:]' '[:lower:]')"
   validate_domain "$HY2_DOMAIN"
 fi
@@ -2369,13 +2430,13 @@ ENABLE_CDN=0
 CDN_PUBLIC_DOMAIN=""
 CDN_ORIGIN_DOMAIN=""
 if [[ -f "$CDN_STATE_DIR/origin-domain" ]]; then
-  if ask_yes_no_default_yes "Настроить origin для VLESS/XHTTP через CDN?"; then ENABLE_CDN=1; fi
-elif ask_yes_no "Настроить origin для VLESS/XHTTP через CDN?"; then
+  if ask_yes_no_default_yes "Настроить origin для VLESS/XHTTP через CDN?" cdn; then ENABLE_CDN=1; fi
+elif ask_yes_no "Настроить origin для VLESS/XHTTP через CDN?" cdn; then
   ENABLE_CDN=1
 fi
 if (( ENABLE_CDN )); then
-  CDN_PUBLIC_DOMAIN="$(read_required 'Публичный домен CDN (например, cdnn.willvpn.space): ')"
-  CDN_ORIGIN_DOMAIN="$(read_required 'Домен origin (например, originn.willvpn.space): ')"
+  CDN_PUBLIC_DOMAIN="$(read_required 'Публичный домен CDN (например, cdnn.willvpn.space): ' cdn_public_domain)"
+  CDN_ORIGIN_DOMAIN="$(read_required 'Домен origin (например, originn.willvpn.space): ' cdn_origin_domain)"
   CDN_PUBLIC_DOMAIN="$(printf '%s' "$CDN_PUBLIC_DOMAIN" | tr '[:upper:]' '[:lower:]')"
   CDN_ORIGIN_DOMAIN="$(printf '%s' "$CDN_ORIGIN_DOMAIN" | tr '[:upper:]' '[:lower:]')"
   validate_domain "$CDN_PUBLIC_DOMAIN"
@@ -2436,7 +2497,7 @@ configure_public_firewall
 configure_scanner_block
 configure_gov_block
 
-if ask_yes_no_default_yes "Настроить сеть под большой трафик (BBR, буферы TCP/UDP, лимиты)?"; then
+if ask_yes_no_default_yes "Настроить сеть под большой трафик (BBR, буферы TCP/UDP, лимиты)?" network_tuning; then
   apply_network_tuning
 fi
 
@@ -2457,7 +2518,7 @@ if (( ENABLE_SITE || ENABLE_HY2 || ENABLE_CDN )); then
     if (( ENABLE_SITE )); then point_dns "$SITE_DOMAIN"; dns_names="$SITE_DOMAIN"; fi
     if (( ENABLE_HY2 && ! SHARED_DOMAIN )); then point_dns "$HY2_DOMAIN"; dns_names="${dns_names:+$dns_names }$HY2_DOMAIN"; fi
     if (( ENABLE_CDN )); then point_dns "$CDN_ORIGIN_DOMAIN"; dns_names="${dns_names:+$dns_names }$CDN_ORIGIN_DOMAIN"; fi
-    if ask_yes_no_default_yes "Следить за IP ноды и чинить DNS автоматически?"; then
+    if ask_yes_no_default_yes "Следить за IP ноды и чинить DNS автоматически?" watch_dns; then
       enable_dns_watch "$dns_names"
     fi
   fi
