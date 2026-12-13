@@ -2257,8 +2257,41 @@ run_restore() {
   run_status || true
 }
 
+install_will_master_agent() {
+  local mode="${1:-optional}" master_url="${WILL_MASTER_URL:-https://master.willpss.cc}"
+  local enrollment_token="${WILL_MASTER_ENROLL_TOKEN:-}" setup_file result=0
+  if [[ -f /etc/will-node-agent/config.json && -z "$enrollment_token" ]]; then
+    ok "Агент мастер-панели will уже подключён"
+    return 0
+  fi
+  if [[ -z "$enrollment_token" ]]; then
+    if [[ ! -t 0 ]]; then
+      warn "Для подключения мастер-панели передайте WILL_MASTER_ENROLL_TOKEN или запустите $0 --master-agent"
+      [[ "$mode" != required ]]
+      return
+    fi
+    if [[ "$mode" != required ]] && ! ask_yes_no_default_yes "Подключить ноду к мастер-панели will?"; then return 0; fi
+    read -r -s -p "  Одноразовый ключ из мастер-панели: " enrollment_token </dev/tty
+    printf '\n'
+  fi
+  [[ "$enrollment_token" =~ ^[A-Za-z0-9_-]{32,128}$ ]] || { warn "Некорректный ключ подключения"; return 1; }
+  [[ "$master_url" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?/?$ ]] || { warn "Некорректный HTTPS-адрес мастер-панели"; return 1; }
+  master_url="${master_url%/}"
+  setup_file="$(mktemp /tmp/will-node-agent-install.XXXXXXXX)"
+  step "Мастер-панель will"
+  if curl -fsSL --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 40 "$master_url/agent/install.sh" -o "$setup_file"; then
+    WILL_MASTER_URL="$master_url" WILL_MASTER_ENROLL_TOKEN="$enrollment_token" bash "$setup_file" || result=$?
+  else
+    result=1
+  fi
+  rm -f "$setup_file"
+  unset enrollment_token
+  return "$result"
+}
+
 [[ $EUID -eq 0 ]] || die "Run as root"
 case "${1:-}" in
+  --master-agent) install_will_master_agent required; exit $? ;;
   --status) run_status; exit $? ;;
   --backup) run_backup "${2:-}"; exit 0 ;;
   --restore) [[ -n "${2:-}" ]] || die "Использование: $0 --restore <архив.tar.gz>"; run_restore "$2"; exit 0 ;;
@@ -2660,4 +2693,8 @@ if (( ENABLE_CDN )); then
   if [[ -f "/etc/letsencrypt/renewal/$CDN_PUBLIC_DOMAIN.conf" ]]; then
     echo "Старый сертификат $CDN_PUBLIC_DOMAIN оставлен без изменений. После переключения CDN и проверки, если нигде больше не используется, удалите его: certbot delete --cert-name $CDN_PUBLIC_DOMAIN"
   fi
+fi
+
+if ! install_will_master_agent; then
+  warn "Агент не подключён. Нода VPN продолжает работать; подключить агент можно позже через --master-agent."
 fi
