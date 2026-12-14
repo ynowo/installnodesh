@@ -1779,7 +1779,7 @@ import urllib.request
 API = os.environ.get("CF_API_BASE", "https://api.cloudflare.com/client/v4")
 TOKEN = os.environ.get("CF_API_TOKEN", "")
 TTL = 60
-PANEL_API = os.environ.get("NODE_DNS_API", "https://app.willvpn.space/api/node-installer/dns")
+PANEL_API = os.environ.get("NODE_DNS_API", "https://app.willpss.cc/api/node-installer/dns")
 
 
 def node_key():
