@@ -13,7 +13,8 @@ command -v curl >/dev/null 2>&1 || { echo "нужен curl"; exit 1; }
 
 check_family() {
   local fam="$1" ip country page code_oa code_an
-  ip="$(curl -"$fam" -s -m 8 https://api.ipify.org 2>/dev/null || true)"
+  ip="$(curl -"$fam" -s -m 8 https://api64.ipify.org 2>/dev/null || true)"
+  if [[ "$fam" == 6 && "$ip" != *:* ]] || [[ "$fam" == 4 && ! "$ip" =~ ^[0-9.]+$ ]]; then ip=""; fi
   if [[ -z "$ip" ]]; then
     printf '\n%sIPv%s%s: %sнет выхода в интернет по IPv%s%s\n' "$B" "$fam" "$N" "$D" "$fam" "$N"
     return
